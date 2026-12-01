@@ -1,10 +1,12 @@
 import os
-import gc
+import threading
+from functools import lru_cache
 from flask import Flask, request, jsonify
 from flask_cors import CORS
 import joblib
 import cv2
 import numpy as np
+from ai_edge_litert.interpreter import Interpreter  # Runtime ligero de TFLite (sin TensorFlow completo)
 
 app = Flask(__name__)
 CORS(app) # Habilitamos CORS para Angular
@@ -20,34 +22,53 @@ rice_fixed_size = (100, 100)
 rice_classes = ['Saludable', 'ManchaMarron', 'Tizon']
 # coffee_classes = ['healthy', 'miner', 'rust']
 
-# --- 2. FUNCIONES DE PREPROCESAMIENTO ---
-def preprocess_image_banana(img_bytes, target_size=(224, 224)):
+# --- 2. CARGA DE MODELOS (una sola vez por proceso) ---
+# Cada modelo se carga la primera vez que se usa y queda en memoria para las
+# siguientes peticiones. Así el servidor arranca rápido y no se vuelve a leer
+# el archivo del disco en cada predicción.
+_banana_lock = threading.Lock()  # El intérprete de TFLite no es seguro entre hilos
+
+@lru_cache(maxsize=None)
+def get_banana_interpreter():
+    interpreter = Interpreter(model_path=banana_model_path)
+    interpreter.allocate_tensors()
+    return interpreter
+
+@lru_cache(maxsize=None)
+def get_rice_model():
+    return joblib.load(rice_model_path)
+
+# --- 3. FUNCIONES DE PREPROCESAMIENTO ---
+def decode_image(img_bytes):
     img = cv2.imdecode(np.frombuffer(img_bytes, np.uint8), cv2.IMREAD_COLOR)
+    if img is None:
+        raise ValueError('No se pudo procesar la imagen.')
+    return img
+
+def preprocess_image_banana(img_bytes, target_size=(224, 224)):
+    img = decode_image(img_bytes)
     img = cv2.resize(img, target_size)
     img = img / 255.0
     img = np.expand_dims(img, axis=0)
     return img.astype(np.float32)
 
 def preprocess_image(img_bytes, target_size=rice_fixed_size):
-    img = cv2.imdecode(np.frombuffer(img_bytes, np.uint8), cv2.IMREAD_COLOR)
-    if img is not None:
-        img = cv2.resize(img, target_size)
-        img = img / 255.0
-        img = cv2.GaussianBlur(img, (5, 5), 0)
-        img_array = img.flatten()
-        return img_array
-    else:
-        raise ValueError('No se pudo procesar la imagen.')
+    img = decode_image(img_bytes)
+    img = cv2.resize(img, target_size)
+    img = img / 255.0
+    img = cv2.GaussianBlur(img, (5, 5), 0)
+    img_array = img.flatten()
+    return img_array
 
 # def preprocess_image_coffee(img_bytes, target_size=(224, 224)):
-#     img = cv2.imdecode(np.frombuffer(img_bytes, np.uint8), cv2.IMREAD_COLOR)
+#     img = decode_image(img_bytes)
 #     img = cv2.resize(img, target_size)
 #     img = img / 255.0
 #     img = np.expand_dims(img, axis=0)
 #     return img
 
 
-# --- 3. RUTAS DE LA API ---
+# --- 4. RUTAS DE LA API ---
 @app.route('/', methods=['GET'])
 def routeHome():
     return jsonify({"mensaje": "¡API de Inteligencia Artificial conectada y funcionando!"})
@@ -61,35 +82,25 @@ def Banana():
     if file.filename == '':
         return jsonify({'error': 'No selected file'}), 400
 
-    if file:
-        img_bytes = file.read()
+    img_bytes = file.read()
+    try:
         img_array = preprocess_image_banana(img_bytes)
-        
-        # --- LAZY LOADING CON TENSORFLOW LITE ---
-        import tensorflow as tf # Importamos tf solo cuando se necesita
-        
-        # 1. Cargamos el modelo ligero
-        interpreter = tf.lite.Interpreter(model_path=banana_model_path)
-        interpreter.allocate_tensors()
-        
-        # 2. Obtenemos las "puertas" de entrada y salida del modelo
-        input_details = interpreter.get_input_details()
-        output_details = interpreter.get_output_details()
-        
-        # 3. Le pasamos la imagen y hacemos la predicción
+    except ValueError as e:
+        return jsonify({'error': str(e)}), 400
+
+    interpreter = get_banana_interpreter()
+    input_details = interpreter.get_input_details()
+    output_details = interpreter.get_output_details()
+
+    with _banana_lock:
         interpreter.set_tensor(input_details[0]['index'], img_array)
         interpreter.invoke()
         prediction = interpreter.get_tensor(output_details[0]['index'])
-        
-        # 4. Obtenemos el resultado
-        predicted_class = np.argmax(prediction, axis=1)[0]
-        result = banana_classes[predicted_class]
-        
-        # LIMPIEZA EXTREMA DE MEMORIA
-        del interpreter
-        gc.collect()
-        
-        return jsonify({'prediction': result})
+
+    predicted_class = int(np.argmax(prediction, axis=1)[0])
+    result = banana_classes[predicted_class]
+
+    return jsonify({'prediction': result})
 
 @app.route('/rice-disease', methods=['POST'])
 def Arroz():
@@ -100,25 +111,21 @@ def Arroz():
     if file.filename == '':
         return jsonify({'error': 'No selected file'}), 400
 
-    if file:
-        img_bytes = file.read()
-        try:
-            img_array = preprocess_image(img_bytes)
-        except ValueError as e:
-            return jsonify({'error': str(e)}), 400
+    img_bytes = file.read()
+    try:
+        img_array = preprocess_image(img_bytes)
+    except ValueError as e:
+        return jsonify({'error': str(e)}), 400
 
-        # LAZY LOADING: Cargamos el modelo solo aquí
-        rice_model = joblib.load(rice_model_path)
-        
-        prediction = rice_model.predict([img_array])
-        result = rice_classes[prediction[0]]
-        
-        # LIMPIEZA DE MEMORIA RAM
-        del rice_model
-        gc.collect()
-        
-        return jsonify({'prediction': result})
+    prediction = get_rice_model().predict([img_array])
+    result = rice_classes[prediction[0]]
 
+    return jsonify({'prediction': result})
+
+# NOTA: el modelo de café está en formato Keras (.h5). Como el backend ya no
+# instala TensorFlow, para reactivarlo hay que convertirlo a .tflite (igual que
+# el de banano) y cargarlo con Interpreter, como en get_banana_interpreter().
+#
 # @app.route('/coffee-disease', methods=['POST'])
 # def Cafe():
 #     if 'file' not in request.files:
@@ -128,22 +135,17 @@ def Arroz():
 #     if file.filename == '':
 #         return jsonify({'error': 'No selected file'}), 400
 #
-#     if file:
-#         img_bytes = file.read()
+#     img_bytes = file.read()
+#     try:
 #         img_array = preprocess_image_coffee(img_bytes)
-#         
-#         # LAZY LOADING: Cargamos el modelo solo aquí
-#         coffee_model = load_model(coffee_model_path)
-#         
-#         prediction = coffee_model.predict(img_array)
-#         predicted_class = np.argmax(prediction, axis=1)[0]
-#         result = coffee_classes[predicted_class]
-#         
-#         # LIMPIEZA DE MEMORIA RAM
-#         del coffee_model
-#         gc.collect()
-#         
-#         return jsonify({'prediction': result})
+#     except ValueError as e:
+#         return jsonify({'error': str(e)}), 400
+#
+#     prediction = get_coffee_model().predict(img_array)
+#     predicted_class = int(np.argmax(prediction, axis=1)[0])
+#     result = coffee_classes[predicted_class]
+#
+#     return jsonify({'prediction': result})
 
 if __name__ == '__main__':
     app.run(debug=True)
