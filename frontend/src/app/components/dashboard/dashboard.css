@@ -1,4 +1,4 @@
-@import url("https://fonts.googleapis.com/css2?family=Poppins:wght@300;400;600;800&display=swap");
+/* La fuente Poppins se carga en src/index.html (no aquí) para no inflar el CSS del componente */
 
 /* =========================================
    1. CONTENEDOR PRINCIPAL (Sin Scroll)
